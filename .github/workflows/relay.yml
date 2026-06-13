@@ -1,0 +1,81 @@
+# Workflow GitHub Actions d'EXEMPLE pour le rotateur `github_actions` de MyCloudToolbox.
+# (chantier « A via C » — egress cloud relais. ⚠️ BEST-EFFORT, à valider avec un vrai compte.)
+#
+# ─────────────────────────────────────────────────────────────────────────────────────────────
+# INSTALLATION
+#   1. Crée un dépôt **PUBLIC** sur un **COMPTE JETABLE** (jamais ton compte perso/entreprise :
+#      l'abus d'Actions est sanctionné par GitHub — cf. ses ToS).
+#   2. Place CE fichier en `.github/workflows/relay.yml` dans ce dépôt (renomme-le `relay.yml`).
+#   3. Crée un PAT (token) avec les scopes `workflow` + `secrets` (read/write Actions secrets) ;
+#      renseigne dans config.json :
+#        "relay": { "github_actions": { "token": "<PAT>", "repo": "owner/repo-public" } }
+#   4. Lance : ./o365spray.py -e users.txt --rotation github_actions --experimental-rotation
+#
+# 🔒 CHIFFREMENT (anti-fuite des logs publics, calqué sur IPSpinner) — AES-256-GCM :
+#   - le client pose une clé AES-256 comme **secret de dépôt** `AES256_KEY_HEX` (masquée par GitHub) ;
+#   - la **requête** arrive CHIFFRÉE dans `inputs.req` (ciphertext hex) ;
+#   - ce workflow déchiffre, exécute la requête, puis imprime la **réponse CHIFFRÉE**.
+#   => les logs (publics) ne contiennent QUE du ciphertext, jamais les mots de passe ni les réponses
+#      en clair. (Garde quand même un compte jetable + supprime les runs : défense en profondeur.)
+#
+# CONTRAT (doit correspondre EXACTEMENT à rotation/_cloud_clients.py + rotation/_relay_crypto.py) :
+#   - format AES : hex( nonce(12o) || AES-256-GCM(ciphertext||tag) ), clé = secret hex de 32 octets.
+#   - entrée  `req`  = aes( json{ "method","url","headers"(dict),"body":base64(body) } )
+#   - sortie (logs)  = ===RELAY_RESP===<aes( json{ "status","headers"(dict),"body":base64(body) } )>===END===
+# ─────────────────────────────────────────────────────────────────────────────────────────────
+
+name: relay
+
+on:
+  workflow_dispatch:
+    inputs:
+      req:
+        description: "requête CHIFFRÉE (AES-256-GCM, hex) — injectée par le rotateur"
+        required: true
+
+permissions:
+  contents: read   # principe du moindre privilège
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Install crypto dep
+        run: pip install --quiet cryptography
+      - name: Relay one HTTP request (encrypted)
+        env:
+          REQ_ENC: ${{ inputs.req }}
+          AES_KEY_HEX: ${{ secrets.AES256_KEY_HEX }}   # masqué par GitHub dans les logs
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, ssl, urllib.request, urllib.error
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          KEY = bytes.fromhex(os.environ["AES_KEY_HEX"])
+
+          def dec(h):
+              raw = bytes.fromhex(h)
+              return AESGCM(KEY).decrypt(raw[:12], raw[12:], None)   # nonce(12o) préfixé
+
+          def enc(b):
+              n = os.urandom(12)
+              return (n + AESGCM(KEY).encrypt(n, b, None)).hex()
+
+          q = json.loads(dec(os.environ["REQ_ENC"]))
+          data = base64.b64decode(q.get("body", "")) or None
+          _skip = {"content-length", "accept-encoding", "connection", "proxy-connection", "host"}
+          headers = {k: v for k, v in (q.get("headers") or {}).items() if k.lower() not in _skip}
+          req = urllib.request.Request(q["url"], data=data, method=q.get("method", "GET"), headers=headers)
+          ctx = ssl._create_unverified_context()       # parité avec le spray (ssl=False)
+          try:
+              r = urllib.request.urlopen(req, context=ctx, timeout=30)
+              status, rh, body = r.getcode(), dict(r.headers), r.read()
+          except urllib.error.HTTPError as e:           # 4xx/5xx = réponse valable à relayer
+              status, rh, body = e.code, dict(e.headers), e.read()
+          out = json.dumps({"status": status, "headers": rh,
+                            "body": base64.b64encode(body).decode()}).encode()
+          print("===RELAY_RESP===" + enc(out) + "===END===")
+          PY
